@@ -42,13 +42,18 @@ require_target() {
     backing=$(cryptsetup status "$DATA_MAPPER" | awk '$1=="device:" {print $2}')
     [[ $(readlink -f "$backing") == "$(readlink -f "$DATA_PART")" ]] || fail 'Data mapping does not match configured data partition.'
     [[ $(readlink -f "$(findmnt -nro SOURCE --target "$TARGET/boot/efi")") == "$(readlink -f "$EFI_PART")" ]] || fail 'Target ESP does not match configured OS partition.'
-    [[ $(findmnt -nro SOURCE --target "$TARGET") == /dev/mapper/$ROOT_MAPPER* ]] || fail 'Unexpected target source.'
+    verify_target_root
 }
-verify_initramfs() {
-    local image=$1 listing
-    listing=$(lsinitramfs "$image") || fail "Cannot inspect $image"
-    [[ $listing == *cryptroot/crypttab* ]] || fail "Root unlock configuration missing: $image"
-    [[ $listing != *luks-data-keyfile* && $listing != *luks-incus-keyfile* ]] || fail "Secondary key found: $image"
+verify_target_root() {
+    local source fsroot expected actual
+    source=$(findmnt -nro SOURCE -t btrfs --mountpoint "$TARGET") ||
+        fail 'Expected a Btrfs mount at the target.'
+    fsroot=$(findmnt -nro FSROOT --mountpoint "$TARGET") || fail 'Missing filesystem root.'
+    expected=$(readlink -e "/dev/mapper/$ROOT_MAPPER") || fail 'Missing root mapper.'
+    actual=$(readlink -e "${source%%\[*}") || fail 'Unknown mounted device.'
+    [[ $actual == "$expected" ]] || fail 'Wrong mounted device.'
+    cryptsetup isLuks "$ROOT_PART" || fail 'Configured root partition is not a readable LUKS container.'
+    [[ $fsroot == "/$SUBVOL_ROOT" ]] || fail 'Wrong root subvolume.'
 }
 # --- Btrfs subvolume names ---
 # These are the subvolumes that will be created on the OS disk.

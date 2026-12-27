@@ -65,15 +65,8 @@ CHROOT_EOF
 
 
 chroot "$TARGET" update-initramfs -u -k all
+source "$SCRIPT_DIR/../maintenance/update-limine"
 for image in "$TARGET"/boot/initrd.img-*; do
-    verify_initramfs "$image"
-    checked=$(mktemp -d "$TARGET/root/initramfs-check.XXXXXX")
-    unmkinitramfs "$image" "$checked"
-    while IFS= read -r -d '' config; do
-        if grep -E 'cryptdata|luks-data-keyfile' "$config" >/dev/null; then
-            fail "Data disk present in early-boot crypttab: $config"
-        fi
-    done < <(find "$checked" -type f -path '*/cryptroot/crypttab' -print0)
-    # Checked files remain inside encrypted root for inspection.
+    verify_initramfs "$image" "$ROOT_PART_UUID" "$TARGET/root"
 done
 echo 'Next: 04-install-limine.sh. Record and test both recovery passphrases.'

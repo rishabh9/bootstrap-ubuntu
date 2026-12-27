@@ -1,5 +1,143 @@
 #!/usr/bin/env bash
 # Installed by fresh-install script 04. No partitioning/encryption changes.
+verify_initramfs() (
+    set -euo pipefail
+    local image=$1 uuid=${2:?Missing root UUID} listing tmp
+    tmp=$(mktemp -d "${3:?Missing scratch directory}/initramfs-check.XXXXXX") || exit 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    export TMPDIR="$tmp"
+    listing=$(lsinitramfs "$image") || exit 1
+    [[ $listing != *luks-data-keyfile* && $listing != *luks-incus-keyfile* ]] ||
+        { echo "Secondary key found: $image" >&2; exit 1; }
+    unmkinitramfs "$image" "$tmp" || exit 1
+    local tab
+    # Multiple matches produce a multi-line value that cannot equal either path.
+    tab=$(find "$tmp" -type f -path '*/cryptroot/crypttab' -print) || exit 1
+    [[ $tab == "$tmp/main/cryptroot/crypttab" || $tab == "$tmp/cryptroot/crypttab" ]] ||
+        { echo "Missing, ambiguous or unexpected root crypttab: $image" >&2; exit 1; }
+    awk -v uuid="UUID=$uuid" '
+        /^[[:space:]]*#/ || !NF { next }
+        $1 != "cryptroot" || tolower($2) != tolower(uuid) || $3 != "none" { bad=1 }
+        { rows++ }
+        END { exit (bad || rows != 1) }
+    ' "$tab" || { echo "Invalid root crypttab: $image" >&2; exit 1; }
+)
+
+render_menu() {
+    local relative=$1 current_version=$2 previous_version=$3
+    cat <<EOF
+timeout: 5
+/Ubuntu ($current_version)
+    PROTOCOL: linux
+    PATH: boot():$relative/kernel-0
+    MODULE_PATH: boot():$relative/initrd-0
+    CMDLINE: root=/dev/mapper/cryptroot rootflags=subvol=@ rw quiet splash
+/Ubuntu (previous installed kernel $previous_version)
+    PROTOCOL: linux
+    PATH: boot():$relative/kernel-1
+    MODULE_PATH: boot():$relative/initrd-1
+    CMDLINE: root=/dev/mapper/cryptroot rootflags=subvol=@ rw quiet splash
+EOF
+}
+
+# Ignore display settings and extra kernel arguments. Each slot must have
+# its own complete Linux entry with the matching kernel and initramfs.
+menu_matches() {
+    [[ -f $1 ]] || return 1
+    awk -v base="boot():$2/" '
+        function finish(    slot) {
+            if (!linux_entry || !root || !subvol || paths != 1 || modules != 1) return
+            for (slot = 0; slot <= 1; slot++)
+                if (kernel == base "kernel-" slot && initrd == base "initrd-" slot)
+                    found[slot] = 1
+        }
+        /^[[:space:]]*\// {
+            finish()
+            entry = 1
+            linux_entry = root = subvol = paths = modules = 0
+            next
+        }
+        !entry { next }
+        toupper($1) == "PROTOCOL:" { linux_entry = (tolower($2) == "linux") }
+        toupper($1) == "PATH:" { kernel = $2; paths++ }
+        toupper($1) == "MODULE_PATH:" { initrd = $2; modules++ }
+        toupper($1) == "CMDLINE:" {
+            root = subvol = 0
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^root=/) root = ($i == "root=/dev/mapper/cryptroot")
+                if ($i ~ /^rootflags=/) subvol = ($i == "rootflags=subvol=@")
+            }
+        }
+        END { finish(); exit !(found[0] && found[1]) }
+    ' "$1"
+}
+
+publish_menus() {
+    local relative=$1 mode=$2 directory menu config changed=0
+    for directory in "$ESP/EFI/limine" "$ESP/EFI/BOOT" "$ESP"; do
+        menu=$directory/limine.conf
+        if [[ $mode == repair ]] && menu_matches "$menu" "$relative"; then
+            continue
+        fi
+        mkdir -p "$directory"
+        config=$(mktemp "$menu.XXXXXX")
+        render_menu "$relative" "$3" "$4" > "$config"
+        mv -fT "$config" "$menu"
+        changed=1
+    done
+    if (( changed )); then sync; fi
+}
+
+generation_matches() {
+    local name=$1 slot dir="$ESP/limine-generations/$1"
+    local -a versions=("$2" "$3")
+    [[ $name =~ ^boot\.[a-zA-Z0-9]{6}$ && -d $dir ]] || return 1
+    for slot in 0 1; do
+        cmp -s "$BOOT/vmlinuz-${versions[$slot]}" "$dir/kernel-$slot" || return 1
+        cmp -s "$BOOT/initrd.img-${versions[$slot]}" "$dir/initrd-$slot" || return 1
+    done
+}
+
+update_generation() {
+    local root_uuid=$1 version previous slot generation available needed=0
+    local -a versions=("${@:2}")
+    for version in "${versions[@]}"; do
+        verify_initramfs "$BOOT/initrd.img-$version" "$root_uuid" /root || return 1
+    done
+    # A single installed kernel fills both slots, but needs only one verification.
+    [[ ${#versions[@]} == 2 ]] || versions+=("${versions[0]}")
+
+    if [[ -f $ESP/limine-generations/current ]]; then
+        previous=$(<"$ESP/limine-generations/current")
+        if generation_matches "$previous" "${versions[@]}"; then
+            publish_menus "/limine-generations/$previous" repair "${versions[@]}"
+            return 0
+        fi
+    fi
+
+    for version in "${versions[@]}"; do
+        needed=$((needed + $(stat -c %s "$BOOT/vmlinuz-$version") + $(stat -c %s "$BOOT/initrd.img-$version")))
+    done
+    available=$(df -B1 --output=avail "$ESP" | tail -1)
+    (( available > needed + 16777216 )) || { echo 'ESP lacks staging space; review and remove unreferenced generations manually' >&2; exit 1; }
+    mkdir -p "$ESP/limine-generations"
+    generation=$(mktemp -d "$ESP/limine-generations/boot.XXXXXX")
+    for slot in 0 1; do
+        version=${versions[$slot]}
+        cp "$BOOT/vmlinuz-$version" "$generation/kernel-$slot"
+        cp "$BOOT/initrd.img-$version" "$generation/initrd-$slot"
+        cmp "$BOOT/vmlinuz-$version" "$generation/kernel-$slot"
+        cmp "$BOOT/initrd.img-$version" "$generation/initrd-$slot"
+    done
+    sync
+    publish_menus "${generation#"$ESP"}" new "${versions[@]}"
+    printf '%s\n' "${generation##*/}" > "$ESP/limine-generations/current.new"
+    mv "$ESP/limine-generations/current.new" "$ESP/limine-generations/current"
+    echo "Published complete Limine generation: $generation"
+    # Do not automatically delete recovery generations. Repeated identical hooks are no-ops.
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 set -euo pipefail
 ESP=/boot/efi
 BOOT=/boot
@@ -16,68 +154,7 @@ for kernel in "${kernels[@]}"; do
     [[ ${#versions[@]} == 2 ]] && break
 done
 [[ ${#versions[@]} -gt 0 ]] || { echo 'No complete kernel pair' >&2; exit 1; }
-[[ ${#versions[@]} == 2 ]] || versions+=("${versions[0]}")
-needed=0
-for version in "${versions[@]}"; do
-    listing=$(lsinitramfs "$BOOT/initrd.img-$version")
-    [[ $listing == *cryptroot/crypttab* && $listing != *luks-data-keyfile* && $listing != *luks-incus-keyfile* ]] || { echo 'Unsafe initramfs' >&2; exit 1; }
-    needed=$((needed + $(stat -c %s "$BOOT/vmlinuz-$version") + $(stat -c %s "$BOOT/initrd.img-$version")))
-done
-# Repeated package hooks with identical inputs must not consume another generation.
-previous=''
-if [[ -f $ESP/limine-generations/current ]]; then
-    previous=$(cat "$ESP/limine-generations/current")
-    if [[ $previous == boot.* && $previous != */* && -d $ESP/limine-generations/$previous ]]; then
-        unchanged=1
-        for slot in 0 1; do
-            cmp -s "$BOOT/vmlinuz-${versions[$slot]}" "$ESP/limine-generations/$previous/kernel-$slot" || unchanged=0
-            cmp -s "$BOOT/initrd.img-${versions[$slot]}" "$ESP/limine-generations/$previous/initrd-$slot" || unchanged=0
-        done
-        if (( unchanged )); then
-            for menu in "$ESP/limine.conf" "$ESP/EFI/limine/limine.conf" "$ESP/EFI/BOOT/limine.conf"; do
-                [[ -f $menu ]] && grep -F "limine-generations/$previous/" "$menu" >/dev/null || unchanged=0
-            done
-            (( ! unchanged )) || { echo 'Limine pairs unchanged'; exit 0; }
-        fi
-    fi
-fi
-available=$(df -B1 --output=avail "$ESP" | tail -1)
-(( available > needed + 16777216 )) || { echo 'ESP lacks staging space; review and remove unreferenced generations manually' >&2; exit 1; }
-mkdir -p "$ESP/limine-generations"
-generation=$(mktemp -d "$ESP/limine-generations/boot.XXXXXX")
-for slot in 0 1; do
-    version=${versions[$slot]}
-    cp "$BOOT/vmlinuz-$version" "$generation/kernel-$slot"
-    cp "$BOOT/initrd.img-$version" "$generation/initrd-$slot"
-    cmp "$BOOT/vmlinuz-$version" "$generation/kernel-$slot"
-    cmp "$BOOT/initrd.img-$version" "$generation/initrd-$slot"
-done
-sync
-relative=${generation#"$ESP"}
-config=$(mktemp "$ESP/limine.conf.XXXXXX")
-cat > "$config" <<EOF
-timeout: 5
-/Ubuntu (${versions[0]})
-    PROTOCOL: linux
-    PATH: boot():$relative/kernel-0
-    MODULE_PATH: boot():$relative/initrd-0
-    CMDLINE: root=/dev/mapper/cryptroot rootflags=subvol=@ rw quiet splash
-/Ubuntu (previous installed kernel ${versions[1]})
-    PROTOCOL: linux
-    PATH: boot():$relative/kernel-1
-    MODULE_PATH: boot():$relative/initrd-1
-    CMDLINE: root=/dev/mapper/cryptroot rootflags=subvol=@ rw quiet splash
-EOF
-# Each menu always names a fully written generation. Keep old generations for recovery.
-for directory in "$ESP/EFI/limine" "$ESP/EFI/BOOT"; do
-    mkdir -p "$directory"
-    cp "$config" "$directory/limine.conf.new"
-    mv "$directory/limine.conf.new" "$directory/limine.conf"
-done
-mv "$config" "$ESP/limine.conf"
-sync
-printf '%s\n' "${generation##*/}" > "$ESP/limine-generations/current.new"
-mv "$ESP/limine-generations/current.new" "$ESP/limine-generations/current"
-echo "Published complete Limine generation: $generation"
-# Do not automatically delete recovery generations. Repeated identical hooks are no-ops.
-
+device=$(cryptsetup status cryptroot | awk '$1 == "device:" { print $2 }')
+[[ -b $device ]] || { echo 'Cannot resolve cryptroot backing device' >&2; exit 1; }
+root_uuid=$(cryptsetup luksUUID "$device")
+update_generation "$root_uuid" "${versions[@]}"
