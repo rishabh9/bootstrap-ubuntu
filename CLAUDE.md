@@ -3,7 +3,7 @@
 Read README.md for the current Ubuntu 26.04 architecture. Scripts 01–04 are fresh
 installation tools, not installed-system maintenance. Never run them on the user's
 workstation. Use explicit persistent disk identifiers; preserve the P310 for any
-future migration. The completed migration history is in codex-project/HANDOVER.md.
+future migration. See docs/recovery.md for recovery instructions.
 
 The P510 is encrypted Btrfs /data, not Incus storage. Never embed its unlock key
 in initramfs or copy raw recovery keys into the repository. Root unlock precedes
@@ -15,5 +15,5 @@ imply approval to install it on the running workstation. It retains complete
 version generations and publishes menu references only after files are staged.
 
 Run the tests and Bash syntax checks documented in README. Report limits honestly:
-script syntax/guard tests do not establish bootability. Preserve the redacted
-historical recovery snapshot; do not re-enable or rerun the public migration copy.
+script syntax/guard tests do not establish bootability. Keep private recovery material
+out of Git and never rerun the archived migration.

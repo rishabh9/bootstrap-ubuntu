@@ -7,8 +7,8 @@ spanning filesystem is provisioned. Ubuntu 26.04 codename is `resolute`.
 ## Existing workstation versus fresh installation
 
 **The workstation migration is complete. Do not run scripts 01–04 on it.**
-The verified continuation and recovery history are in [codex-project/HANDOVER.md](codex-project/HANDOVER.md).
-Historical reports are evidence from before migration, not current inventory.
+See [workstation recovery](docs/recovery.md) for boot repair, encrypted storage
+and private backup verification.
 
 Scripts 01–04 are destructive **fresh-install tools for a live USB only**. They
 require explicit `FRESH_INSTALL=ERASE_BOTH_DISKS`, root, live-environment detection,
@@ -130,7 +130,6 @@ Do not weaken Argon2 parameters on the basis of their unverified hypotheses.
 
 ```bash
 python3 -m unittest discover -s tests
-python3 codex-project/tools/test-migration-safety.py
 for script in scripts/*.sh maintenance/update-limine; do bash -n "$script"; done
 ```
 
